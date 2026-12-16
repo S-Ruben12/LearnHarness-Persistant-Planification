@@ -76,7 +76,7 @@
 }
 
 .pp-chip-linked {
-  border-color: rgba(96, 165, 250, 0.55);
+  border-color: var(--foreground, rgba(128, 128, 128, 0.65));
 }
 
 .pp-card {
@@ -128,25 +128,27 @@
 .pp-btn {
   padding: 7px 13px;
   border-radius: 7px;
-  border: 1px solid rgba(128, 128, 128, 0.35);
-  background: rgba(128, 128, 128, 0.12);
-  color: inherit;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+  background: var(--secondary, rgba(128, 128, 128, 0.12));
+  color: var(--foreground, inherit);
   font-size: 13px;
   cursor: pointer;
 }
 
 .pp-btn:hover {
-  background: rgba(128, 128, 128, 0.22);
+  background: var(--accent, rgba(128, 128, 128, 0.22));
 }
 
 .pp-btn-primary {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
+  background: var(--primary, rgba(128, 128, 128, 0.25));
+  border-color: var(--primary, rgba(128, 128, 128, 0.45));
+  color: var(--primary-foreground, var(--background, #111111));
+  font-weight: 550;
 }
 
 .pp-btn-primary:hover {
-  background: #1d4ed8;
+  opacity: 0.9;
+  background: var(--primary, rgba(128, 128, 128, 0.35));
 }
 
 .pp-btn-sm {

@@ -183,7 +183,7 @@ function mountPlanificationView(ctx, container, signal) {
         const chip = el(
           'button',
           `pp-chip ${hasPlan ? 'pp-chip-linked' : ''}`,
-          `${t.label} (${t.nodeCount}${state.masteryAvailable ? ` · ${t.masteredCount} mastered` : ''})`
+          t.label
         );
         chip.type = 'button';
         chip.title = hasPlan ? 'Plan already exists for this topic' : `Create a learning plan for ${t.label}`;
