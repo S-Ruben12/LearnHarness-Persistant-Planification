@@ -409,7 +409,10 @@ function createPlanificationEngine(ctx) {
   unregister.push(ctx.handle('plan-update-step', (input) => updateStep(input || {})));
 
   // Tools for teacher / practice / prober agents
-  unregister.push(ctx.registerTools(() => [
+  unregister.push(ctx.registerTools({
+    agents: ['teacher', 'practice', 'prober'],
+    create() {
+      return [
     {
       name: 'planification_list_plans',
       label: 'List persistent learning plans',
@@ -479,7 +482,9 @@ function createPlanificationEngine(ctx) {
       },
       execute: async (_id, input) => toolResult(savePlan(input || {})),
     },
-  ]));
+      ];
+    },
+  }));
 
   refreshInstructions();
 

@@ -36,8 +36,9 @@ test('Persistant Planification saves plans, injects instructions, and reads grap
       handlers.set(name, fn);
       return () => handlers.delete(name);
     },
-    registerTools: (factory) => {
-      registeredTools = factory('chat_1');
+    registerTools: (spec) => {
+      assert.ok(Array.isArray(spec.agents) && spec.agents.length > 0);
+      registeredTools = spec.create({ chatId: 'chat_1' });
       return () => { registeredTools = []; };
     },
     registerInstructions: (cfg) => {
