@@ -23,7 +23,7 @@ function mountPlanificationView(ctx, container, signal) {
   container.appendChild(root);
 
   let state = { plans: [], topics: [], masteryAvailable: false, totalGraphNodes: 0 };
-  let editing = null; // null | { id?, topic, keywordsText, objective, stepsText, active }
+  let editing = null;
   let errorMsg = '';
 
   async function load() {
@@ -37,11 +37,11 @@ function mountPlanificationView(ctx, container, signal) {
     if (!signal?.aborted) render();
   }
 
-  function startNewPlan(prefillTopic = '') {
+  function startNewPlan(prefillCluster = '') {
+    const defaultCluster = prefillCluster || state.topics[0]?.label || '';
     editing = {
       id: null,
-      topic: prefillTopic,
-      keywordsText: prefillTopic ? prefillTopic.toLowerCase() : '',
+      clusterLabel: defaultCluster,
       objective: '',
       stepsText: '',
       active: true,
@@ -52,8 +52,7 @@ function mountPlanificationView(ctx, container, signal) {
   function startEditPlan(plan) {
     editing = {
       id: plan.id,
-      topic: plan.topic,
-      keywordsText: (plan.keywords || []).join(', '),
+      clusterLabel: plan.clusterLabel || plan.topic || '',
       objective: plan.objective,
       stepsText: (plan.steps || []).map((s) => s.title).join('\n'),
       existingSteps: plan.steps || [],
@@ -64,36 +63,46 @@ function mountPlanificationView(ctx, container, signal) {
 
   function renderEditor() {
     const card = el('div', 'pp-card pp-editor');
-    card.appendChild(el('h2', 'pp-section-title', editing.id ? 'Edit Learning Plan' : 'New Persistent Learning Plan'));
+    card.appendChild(el('h2', 'pp-section-title', editing.id ? 'Edit Learning Plan' : 'New Graph-Cluster Learning Plan'));
 
-    const topicLabel = el('label', 'pp-label', 'Topic / Graph Name');
-    const topicInput = el('input', 'pp-input');
-    topicInput.type = 'text';
-    topicInput.placeholder = 'e.g. Mathematics';
-    topicInput.value = editing.topic;
-    topicInput.addEventListener('input', () => { editing.topic = topicInput.value; });
-    topicLabel.appendChild(topicInput);
-    card.appendChild(topicLabel);
-
-    const kwLabel = el('label', 'pp-label', 'Trigger Keywords (comma-separated)');
-    const kwInput = el('input', 'pp-input');
-    kwInput.type = 'text';
-    kwInput.placeholder = 'e.g. math, mathematics, algebra, calculus';
-    kwInput.value = editing.keywordsText;
-    kwInput.addEventListener('input', () => { editing.keywordsText = kwInput.value; });
-    kwLabel.appendChild(kwInput);
-    card.appendChild(kwLabel);
+    const clusterLabelEl = el('label', 'pp-label', 'Linked Graph Cluster');
+    if (state.topics.length > 0) {
+      const select = el('select', 'pp-input');
+      const labels = new Set(state.topics.map((t) => t.label));
+      if (editing.clusterLabel && !labels.has(editing.clusterLabel)) {
+        const customOpt = el('option', '', editing.clusterLabel);
+        customOpt.value = editing.clusterLabel;
+        select.appendChild(customOpt);
+      }
+      for (const t of state.topics) {
+        const opt = el('option', '', t.label);
+        opt.value = t.label;
+        select.appendChild(opt);
+      }
+      select.value = editing.clusterLabel || state.topics[0].label;
+      editing.clusterLabel = select.value;
+      select.addEventListener('change', () => { editing.clusterLabel = select.value; });
+      clusterLabelEl.appendChild(select);
+    } else {
+      const input = el('input', 'pp-input');
+      input.type = 'text';
+      input.placeholder = 'e.g. Mathematics (no graph clusters found yet)';
+      input.value = editing.clusterLabel;
+      input.addEventListener('input', () => { editing.clusterLabel = input.value; });
+      clusterLabelEl.appendChild(input);
+    }
+    card.appendChild(clusterLabelEl);
 
     const objLabel = el('label', 'pp-label', 'Main Learning Objective / Instruction Context');
     const objInput = el('textarea', 'pp-textarea');
     objInput.rows = 4;
-    objInput.placeholder = 'e.g. Teach me everything about mathematics step by step so I master every concept. When I say "continue math", check my graph and mastery, then suggest continuing a concept, going deeper, or moving to the next notion.';
+    objInput.placeholder = 'e.g. Teach me everything about mathematics step by step so I master every concept. Check my graph and mastery, then suggest continuing a concept, going deeper, or moving to the next notion.';
     objInput.value = editing.objective;
     objInput.addEventListener('input', () => { editing.objective = objInput.value; });
     objLabel.appendChild(objInput);
     card.appendChild(objLabel);
 
-    const stepsLabel = el('label', 'pp-label', 'Roadmap Steps (optional, one per line)');
+    const stepsLabel = el('label', 'pp-label', 'Roadmap Steps (optional, one per line — auto-updates from graph & mastery)');
     const stepsInput = el('textarea', 'pp-textarea');
     stepsInput.rows = 5;
     stepsInput.placeholder = 'Foundations & Number Theory\nLinear Algebra\nDifferential Calculus\nProbability & Statistics';
@@ -115,8 +124,7 @@ function mountPlanificationView(ctx, container, signal) {
       try {
         await ctx.call('plan-save', {
           id: editing.id || undefined,
-          topic: editing.topic,
-          keywords: editing.keywordsText,
+          clusterLabel: editing.clusterLabel,
           objective: editing.objective,
           steps,
           active: editing.active,
@@ -153,7 +161,7 @@ function mountPlanificationView(ctx, container, signal) {
       el(
         'p',
         'pp-subtitle',
-        'Define overarching learning plans per topic/graph. Active plans are automatically injected into every teaching session.'
+        'Link a persistent learning plan to a graph cluster so every related session shares the same instruction context.'
       )
     );
     header.appendChild(titleWrap);
@@ -177,18 +185,14 @@ function mountPlanificationView(ctx, container, signal) {
 
     if (state.topics.length > 0 && !editing) {
       const topicsCard = el('div', 'pp-topics-bar');
-      topicsCard.appendChild(el('span', 'pp-topics-label', 'Graph Topics:'));
+      topicsCard.appendChild(el('span', 'pp-topics-label', 'Graph Clusters:'));
       for (const t of state.topics) {
-        const hasPlan = state.plans.some((p) => p.topic.toLowerCase() === t.label.toLowerCase());
-        const chip = el(
-          'button',
-          `pp-chip ${hasPlan ? 'pp-chip-linked' : ''}`,
-          t.label
-        );
+        const hasPlan = state.plans.some((p) => (p.clusterLabel || p.topic || '').toLowerCase() === t.label.toLowerCase());
+        const chip = el('button', `pp-chip ${hasPlan ? 'pp-chip-linked' : ''}`, t.label);
         chip.type = 'button';
-        chip.title = hasPlan ? 'Plan already exists for this topic' : `Create a learning plan for ${t.label}`;
+        chip.title = hasPlan ? 'Edit plan for this cluster' : `Create a learning plan for ${t.label}`;
         chip.addEventListener('click', () => {
-          const existing = state.plans.find((p) => p.topic.toLowerCase() === t.label.toLowerCase());
+          const existing = state.plans.find((p) => (p.clusterLabel || p.topic || '').toLowerCase() === t.label.toLowerCase());
           if (existing) startEditPlan(existing);
           else startNewPlan(t.label);
         });
@@ -208,7 +212,7 @@ function mountPlanificationView(ctx, container, signal) {
         el(
           'p',
           '',
-          'Create a persistent plan (for example "Mathematics") so every future session like "continue math" knows your overarching goal, checks your graph & mastery, and guides your next step.'
+          'Link a persistent plan to a graph cluster so every related teaching session knows your overarching goal, checks your graph & mastery, and auto-updates roadmap progress.'
         )
       );
       const cta = el('button', 'pp-btn pp-btn-primary', 'Create First Plan');
@@ -225,7 +229,7 @@ function mountPlanificationView(ctx, container, signal) {
 
       const top = el('div', 'pp-plan-top');
       const left = el('div', 'pp-plan-meta');
-      left.appendChild(el('h3', 'pp-plan-title', plan.topic));
+      left.appendChild(el('h3', 'pp-plan-title', plan.clusterLabel || plan.topic));
       left.appendChild(el('span', `pp-badge ${plan.active ? 'pp-badge-ok' : ''}`, plan.active ? 'Active' : 'Paused'));
       top.appendChild(left);
 
@@ -255,10 +259,6 @@ function mountPlanificationView(ctx, container, signal) {
       card.appendChild(top);
 
       card.appendChild(el('div', 'pp-objective', plan.objective));
-
-      if (plan.keywords && plan.keywords.length > 0) {
-        card.appendChild(el('div', 'pp-keywords', `Keywords: ${plan.keywords.join(', ')}`));
-      }
 
       if (plan.steps && plan.steps.length > 0) {
         const stepsWrap = el('div', 'pp-steps');

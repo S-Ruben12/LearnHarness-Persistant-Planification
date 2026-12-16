@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const VALID_STEP_STATUSES = new Set(['pending', 'in_progress', 'done']);
+const STOP_WORDS = new Set(['and', 'the', 'for', 'with', 'into', 'from', 'that', 'this', 'about', 'les', 'des', 'une', 'pour', 'avec', 'dans']);
 
 function safeReadJson(filePath, fallback) {
   try {
@@ -35,22 +36,32 @@ function makeId(prefix, label) {
   return `${slug}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
-function normalizeKeywords(raw, topic) {
-  const list = Array.isArray(raw)
-    ? raw
-    : typeof raw === 'string'
-      ? raw.split(',')
-      : [];
-  const seen = new Set();
-  const out = [];
-  for (const item of [...list, topic]) {
-    const clean = String(item || '').trim().toLowerCase();
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      out.push(clean);
-    }
+function tokenize(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f]+/g, ' ')
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !STOP_WORDS.has(t));
+}
+
+function stepMatchesConcept(stepTitle, prop) {
+  const stepLower = String(stepTitle || '').trim().toLowerCase();
+  const nameLower = String(prop?.name || '').trim().toLowerCase();
+  const stmtLower = String(prop?.statement || '').trim().toLowerCase();
+  if (!stepLower) return false;
+  if (nameLower && (nameLower === stepLower || nameLower.includes(stepLower) || stepLower.includes(nameLower))) {
+    return true;
   }
-  return out;
+  const stepTokens = tokenize(stepLower);
+  if (stepTokens.length === 0) return false;
+  const conceptTokens = new Set([...tokenize(nameLower), ...tokenize(stmtLower)]);
+  if (conceptTokens.size === 0) return false;
+  let hits = 0;
+  for (const t of stepTokens) {
+    if (conceptTokens.has(t)) hits += 1;
+  }
+  return hits === stepTokens.length || (stepTokens.length >= 2 && hits / stepTokens.length >= 0.6);
 }
 
 function normalizeSteps(rawSteps) {
@@ -77,16 +88,16 @@ function normalizeSteps(rawSteps) {
 }
 
 function normalizePlan(input, existing) {
-  const topic = String(input.topic ?? existing?.topic ?? '').trim();
+  const clusterLabel = String(input.clusterLabel ?? input.topic ?? existing?.clusterLabel ?? existing?.topic ?? '').trim();
   const objective = String(input.objective ?? existing?.objective ?? '').trim();
-  if (!topic) throw new Error('Plan topic is required.');
+  if (!clusterLabel) throw new Error('Graph cluster is required.');
   if (!objective) throw new Error('Plan learning objective is required.');
 
   const nowIso = new Date().toISOString();
   return {
-    id: String(existing?.id || input.id || makeId('plan', topic)),
-    topic,
-    keywords: normalizeKeywords(input.keywords ?? existing?.keywords ?? [], topic),
+    id: String(existing?.id || input.id || makeId('plan', clusterLabel)),
+    clusterLabel,
+    topic: clusterLabel,
     objective,
     steps: input.steps !== undefined ? normalizeSteps(input.steps) : normalizeSteps(existing?.steps ?? []),
     active: input.active !== undefined ? Boolean(input.active) : (existing?.active ?? true),
@@ -96,7 +107,6 @@ function normalizePlan(input, existing) {
 }
 
 function findMasterySnapshot(dataDirectory) {
-  // Check sibling plugin directories under .../data/plugins/<pluginId>/data/mastery-snapshot.json
   try {
     const pluginsRoot = path.dirname(path.dirname(dataDirectory));
     if (!fs.existsSync(pluginsRoot)) return null;
@@ -117,18 +127,6 @@ function findMasterySnapshot(dataDirectory) {
   return null;
 }
 
-function matchScore(text, terms) {
-  const lower = String(text || '').toLowerCase();
-  if (!lower) return 0;
-  let score = 0;
-  for (const term of terms) {
-    if (!term) continue;
-    if (lower === term) score += 10;
-    else if (lower.includes(term)) score += 4;
-  }
-  return score;
-}
-
 function toolResult(payload) {
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -144,7 +142,13 @@ function createPlanificationEngine(ctx) {
 
   function readStore() {
     const raw = safeReadJson(plansFile, { schemaVersion: 1, plans: [] });
-    const plans = Array.isArray(raw.plans) ? raw.plans : [];
+    const plans = Array.isArray(raw.plans)
+      ? raw.plans.map((p) => ({
+          ...p,
+          clusterLabel: p.clusterLabel || p.topic || '',
+          topic: p.clusterLabel || p.topic || '',
+        }))
+      : [];
     return { schemaVersion: 1, plans };
   }
 
@@ -176,33 +180,77 @@ function createPlanificationEngine(ctx) {
     return { available: true, byId, nodes: found.snapshot.nodes };
   }
 
-  function buildTopicSummaries() {
+  function syncRoadmapStatuses(emitChanges = true) {
+    if (closed || ctx.signal.aborted) return false;
+    const { plans } = readStore();
+    if (plans.length === 0) return false;
+
     const g = getGraphSafe();
     const mastery = getMasteryMap();
     const propById = new Map(g.propositions.map((p) => [p.id, p]));
-    const topics = [];
+    let changed = false;
+    const nowIso = new Date().toISOString();
 
+    const nextPlans = plans.map((plan) => {
+      if (!Array.isArray(plan.steps) || plan.steps.length === 0) return plan;
+      const cluster = g.clusters.find(
+        (c) => c && c.label && c.label.toLowerCase() === plan.clusterLabel.toLowerCase()
+      );
+      const scopedProps = cluster && Array.isArray(cluster.members)
+        ? cluster.members.map((id) => propById.get(id)).filter(Boolean)
+        : [];
+      if (scopedProps.length === 0) return plan;
+
+      let planChanged = false;
+      const nextSteps = plan.steps.map((step) => {
+        const matched = scopedProps.filter((prop) => stepMatchesConcept(step.title, prop));
+        if (matched.length === 0) return step;
+
+        let maxLevel = null;
+        let hasStudied = false;
+        for (const prop of matched) {
+          hasStudied = true; // Concept exists in this graph cluster (studied/captured in a session)
+          const m = mastery.byId.get(prop.id);
+          if (m && typeof m.level === 'number') {
+            maxLevel = maxLevel === null ? m.level : Math.max(maxLevel, m.level);
+          }
+        }
+
+        let targetStatus = step.status;
+        if (maxLevel !== null && maxLevel >= 4) {
+          targetStatus = 'done';
+        } else if (step.status === 'pending' && ((maxLevel !== null && maxLevel >= 1 && maxLevel <= 3) || hasStudied)) {
+          targetStatus = 'in_progress';
+        }
+
+        if (targetStatus !== step.status) {
+          planChanged = true;
+          changed = true;
+          return { ...step, status: targetStatus };
+        }
+        return step;
+      });
+
+      return planChanged ? { ...plan, steps: nextSteps, updatedAt: nowIso } : plan;
+    });
+
+    if (changed) {
+      writeStore(nextPlans);
+      refreshInstructions();
+      if (emitChanges) ctx.events.emit('plans-updated');
+    }
+    return changed;
+  }
+
+  function buildTopicSummaries() {
+    const g = getGraphSafe();
+    const mastery = getMasteryMap();
+    const topics = [];
     for (const cluster of g.clusters) {
       if (!cluster || !cluster.label) continue;
-      const members = Array.isArray(cluster.members) ? cluster.members : [];
-      let masteredCount = 0;
-      let assessedCount = 0;
-      for (const id of members) {
-        const m = mastery.byId.get(id);
-        if (m && m.level !== null && m.level !== undefined) {
-          assessedCount += 1;
-          if (m.level >= 4) masteredCount += 1;
-        }
-      }
       topics.push({
         label: cluster.label,
-        nodeCount: members.length,
-        assessedCount,
-        masteredCount,
-        sampleConcepts: members
-          .slice(0, 5)
-          .map((id) => propById.get(id)?.name || propById.get(id)?.statement)
-          .filter(Boolean),
+        nodeCount: Array.isArray(cluster.members) ? cluster.members.length : 0,
       });
     }
     return { topics, masteryAvailable: mastery.available, totalNodes: g.propositions.length };
@@ -213,21 +261,21 @@ function createPlanificationEngine(ctx) {
     const activePlans = plans.filter((p) => p.active);
     if (activePlans.length === 0) {
       return (
-        'Persistant Planification plugin is active, but no learning plans are configured yet. ' +
-        'If the user asks to set a persistent learning goal or plan for a topic, call planification_upsert_plan to save it.'
+        'Persistant Planification plugin is active, but no graph-cluster learning plans are configured yet. ' +
+        'If the user asks to set a persistent learning plan for a graph cluster, call planification_upsert_plan to save it.'
       );
     }
 
     const lines = [
-      'PERSISTANT PLANIFICATION (Active Topic Learning Plans):',
-      'Whenever the learner starts or continues a topic (for example: "continue math", "let\'s keep going", or asking about a subject below), treat the matching plan as the overarching instruction context for the entire session:',
+      'PERSISTANT PLANIFICATION (Graph-Cluster Learning Plans):',
+      'Every teaching session related to one of the graph clusters below MUST follow its persistent learning plan as the overarching instruction context:',
       '',
     ];
 
     for (const plan of activePlans) {
       const doneCount = plan.steps.filter((s) => s.status === 'done').length;
       const nextStep = plan.steps.find((s) => s.status === 'in_progress') || plan.steps.find((s) => s.status === 'pending');
-      lines.push(`- Topic: "${plan.topic}" (keywords: ${plan.keywords.join(', ')})`);
+      lines.push(`- Graph Cluster: "${plan.clusterLabel}"`);
       lines.push(`  Main Plan / Objective: ${plan.objective}`);
       if (plan.steps.length > 0) {
         lines.push(`  Roadmap Progress: ${doneCount}/${plan.steps.length} steps done${nextStep ? ` | Current/Next step: "${nextStep.title}" (${nextStep.status})` : ' | All steps completed'}`);
@@ -236,11 +284,11 @@ function createPlanificationEngine(ctx) {
 
     lines.push('');
     lines.push(
-      'Required behavior when a session matches (or may match) one of these plans:',
-      '1. Call `planification_get_context` with the topic or user query at the start of the session to inspect the full plan, existing knowledge graph concepts, and mastery levels (if Mastery is installed).',
-      '2. If the Mastery plugin tools (`mastery_query_nodes`) are also available, you may inspect specific concept mastery levels as needed.',
-      '3. Propose the best next step grounded in the plan, the graph, and mastery—for example asking whether the learner wants to: (a) continue or reinforce a partially mastered / in-progress concept, (b) go deeper into an existing notion, or (c) move on to a new notion in the plan.',
-      '4. When a roadmap step is started or completed during the session, call `planification_update_step` so progress persists across all future sessions.'
+      'Required behavior whenever a session relates to a linked graph cluster:',
+      '1. Call `planification_get_context` with `clusterLabel` (or `query`) at the start of the session to inspect the full plan, the cluster\'s knowledge graph concepts, and mastery levels (if Mastery is installed).',
+      '2. If Mastery plugin tools (`mastery_query_nodes`) are also available, use them as needed to check concept mastery.',
+      '3. Propose the best next step grounded in the plan, the cluster\'s graph concepts, and mastery—for example asking whether the learner wants to: (a) continue or reinforce a partially mastered / in-progress concept, (b) go deeper into an existing notion, or (c) move on to a new notion in the plan.',
+      '4. Roadmap steps automatically move to `in_progress` when studied/assessed (level 1-3) and `done` at Mastery >= 4; you can also call `planification_update_step` explicitly when needed.'
     );
 
     return lines.join('\n');
@@ -262,47 +310,50 @@ function createPlanificationEngine(ctx) {
     });
   }
 
-  function getContextForQuery({ topic, query }) {
+  function getContextForQuery({ clusterLabel, topic, query }) {
+    syncRoadmapStatuses(false);
     const { plans } = readStore();
     const g = getGraphSafe();
     const mastery = getMasteryMap();
-    const terms = String(`${topic || ''} ${query || ''}`)
+    const targetLabel = String(clusterLabel || topic || '').trim().toLowerCase();
+    const terms = String(`${targetLabel} ${query || ''}`)
       .toLowerCase()
       .split(/[\s,;:!?]+/)
       .map((t) => t.trim())
       .filter((t) => t.length >= 2);
 
-    const scoredPlans = plans
-      .map((p) => {
-        const hay = `${p.topic} ${p.keywords.join(' ')} ${p.objective}`;
-        return { plan: p, score: terms.length ? matchScore(hay, terms) : (p.active ? 1 : 0) };
-      })
-      .filter((x) => x.score > 0 || (!terms.length && x.plan.active))
-      .sort((a, b) => b.score - a.score)
-      .map((x) => x.plan);
+    const matchedPlans = plans.filter((p) => {
+      if (!p.active) return false;
+      const cl = p.clusterLabel.toLowerCase();
+      if (targetLabel && (cl === targetLabel || cl.includes(targetLabel) || targetLabel.includes(cl))) return true;
+      return terms.some((t) => cl.includes(t) || p.objective.toLowerCase().includes(t));
+    });
 
-    const matchedClusters = g.clusters
-      .map((c) => ({ cluster: c, score: terms.length ? matchScore(c.label, terms) : 1 }))
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 5);
+    const clusterLabelsToInspect = new Set(matchedPlans.map((p) => p.clusterLabel.toLowerCase()));
+    if (targetLabel) clusterLabelsToInspect.add(targetLabel);
 
-    const clusterMemberIds = new Set();
-    for (const { cluster } of matchedClusters) {
-      for (const id of cluster.members || []) clusterMemberIds.add(id);
-    }
+    const matchedClusters = g.clusters.filter((c) => {
+      if (!c || !c.label) return false;
+      const cl = c.label.toLowerCase();
+      if (clusterLabelsToInspect.has(cl)) return true;
+      return terms.some((t) => cl.includes(t));
+    });
 
-    const matchedNodes = [];
-    for (const prop of g.propositions) {
-      const inCluster = clusterMemberIds.has(prop.id);
-      const textScore = terms.length ? matchScore(`${prop.name || ''} ${prop.statement || ''}`, terms) : 0;
-      if (inCluster || textScore > 0) {
-        const m = mastery.byId.get(prop.id);
-        matchedNodes.push({
+    const propById = new Map(g.propositions.map((p) => [p.id, p]));
+    const seenIds = new Set();
+    const graphConcepts = [];
+    for (const cluster of matchedClusters) {
+      for (const id of cluster.members || []) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        const prop = propById.get(id);
+        if (!prop) continue;
+        const m = mastery.byId.get(id);
+        graphConcepts.push({
           id: prop.id,
+          cluster: cluster.label,
           name: prop.name || '',
           statement: prop.statement || '',
-          inMatchedCluster: inCluster,
           masteryLevel: m ? m.level : null,
           masteryLabel: m ? m.label || null : null,
           lastStudiedAt: m ? m.lastStudiedAt || null : null,
@@ -311,15 +362,15 @@ function createPlanificationEngine(ctx) {
     }
 
     return {
-      matchingPlans: scoredPlans,
+      matchingPlans: matchedPlans,
       allActivePlansCount: plans.filter((p) => p.active).length,
       masteryInstalled: mastery.available,
-      matchingClusters: matchedClusters.map((x) => ({
-        label: x.cluster.label,
-        memberCount: Array.isArray(x.cluster.members) ? x.cluster.members.length : 0,
+      matchingClusters: matchedClusters.map((c) => ({
+        label: c.label,
+        memberCount: Array.isArray(c.members) ? c.members.length : 0,
       })),
-      graphConcepts: matchedNodes.slice(0, 60),
-      totalGraphConceptsMatched: matchedNodes.length,
+      graphConcepts: graphConcepts.slice(0, 80),
+      totalGraphConceptsMatched: graphConcepts.length,
     };
   }
 
@@ -332,9 +383,10 @@ function createPlanificationEngine(ctx) {
     if (idx >= 0) nextPlans[idx] = nextPlan;
     else nextPlans.unshift(nextPlan);
     writeStore(nextPlans);
+    syncRoadmapStatuses(false);
     refreshInstructions();
     ctx.events.emit('plans-updated');
-    return nextPlan;
+    return readStore().plans.find((p) => p.id === nextPlan.id) || nextPlan;
   }
 
   function deletePlan(id) {
@@ -394,6 +446,7 @@ function createPlanificationEngine(ctx) {
 
   // RPC handlers for UI
   unregister.push(ctx.handle('plan-list', () => {
+    syncRoadmapStatuses(false);
     const { plans } = readStore();
     const summary = buildTopicSummaries();
     return {
@@ -413,79 +466,88 @@ function createPlanificationEngine(ctx) {
     agents: ['teacher', 'practice', 'prober'],
     create() {
       return [
-    {
-      name: 'planification_list_plans',
-      label: 'List persistent learning plans',
-      description: 'List all saved topic learning plans and their current roadmap progress.',
-      parameters: { type: 'object', additionalProperties: false, properties: {} },
-      execute: async () => toolResult({ plans: readStore().plans }),
-    },
-    {
-      name: 'planification_get_context',
-      label: 'Get persistent plan & graph context',
-      description: 'Retrieve matching persistent learning plan(s), related knowledge graph concepts, and mastery levels (if Mastery is installed) for a topic or query.',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          topic: { type: 'string', description: 'Topic or graph cluster name, e.g. "Mathematics"' },
-          query: { type: 'string', description: 'Keywords from the learner prompt, e.g. "continue math"' },
+        {
+          name: 'planification_list_plans',
+          label: 'List persistent learning plans',
+          description: 'List all graph-cluster learning plans and their current roadmap progress.',
+          parameters: { type: 'object', additionalProperties: false, properties: {} },
+          execute: async () => {
+            syncRoadmapStatuses(false);
+            return toolResult({ plans: readStore().plans });
+          },
         },
-      },
-      execute: async (_id, input) => toolResult(getContextForQuery(input || {})),
-    },
-    {
-      name: 'planification_update_step',
-      label: 'Update plan roadmap step',
-      description: 'Update the status (pending, in_progress, done) of a roadmap step or add a new step to a persistent learning plan.',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['planId'],
-        properties: {
-          planId: { type: 'string' },
-          stepId: { type: 'string', description: 'Existing step ID to update' },
-          title: { type: 'string', description: 'Step title (required when adding a new step)' },
-          notes: { type: 'string' },
-          status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
-        },
-      },
-      execute: async (_id, input) => toolResult(updateStep(input || {})),
-    },
-    {
-      name: 'planification_upsert_plan',
-      label: 'Create or update persistent learning plan',
-      description: 'Create or update a persistent topic learning plan when the learner asks to define or modify their overarching learning objective.',
-      parameters: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['topic', 'objective'],
-        properties: {
-          id: { type: 'string', description: 'Existing plan ID when updating' },
-          topic: { type: 'string' },
-          objective: { type: 'string' },
-          keywords: { type: 'array', items: { type: 'string' } },
-          steps: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                id: { type: 'string' },
-                title: { type: 'string' },
-                notes: { type: 'string' },
-                status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
-              },
+        {
+          name: 'planification_get_context',
+          label: 'Get persistent plan & graph cluster context',
+          description: 'Retrieve the persistent learning plan for a graph cluster, its knowledge graph concepts, and mastery levels (if Mastery is installed).',
+          parameters: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              clusterLabel: { type: 'string', description: 'Graph cluster label, e.g. "Mathematics"' },
+              topic: { type: 'string', description: 'Alias for clusterLabel' },
+              query: { type: 'string', description: 'Learner prompt or concept keywords' },
             },
           },
-          active: { type: 'boolean' },
+          execute: async (_id, input) => toolResult(getContextForQuery(input || {})),
         },
-      },
-      execute: async (_id, input) => toolResult(savePlan(input || {})),
-    },
+        {
+          name: 'planification_update_step',
+          label: 'Update plan roadmap step',
+          description: 'Update the status (pending, in_progress, done) of a roadmap step or add a new step to a persistent learning plan.',
+          parameters: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['planId'],
+            properties: {
+              planId: { type: 'string' },
+              stepId: { type: 'string', description: 'Existing step ID to update' },
+              title: { type: 'string', description: 'Step title (required when adding a new step)' },
+              notes: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
+            },
+          },
+          execute: async (_id, input) => toolResult(updateStep(input || {})),
+        },
+        {
+          name: 'planification_upsert_plan',
+          label: 'Create or update persistent learning plan',
+          description: 'Create or update a persistent graph-cluster learning plan when the learner asks to define or modify their overarching learning objective.',
+          parameters: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['clusterLabel', 'objective'],
+            properties: {
+              id: { type: 'string', description: 'Existing plan ID when updating' },
+              clusterLabel: { type: 'string', description: 'Graph cluster label to link this plan to' },
+              objective: { type: 'string' },
+              steps: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string' },
+                    title: { type: 'string' },
+                    notes: { type: 'string' },
+                    status: { type: 'string', enum: ['pending', 'in_progress', 'done'] },
+                  },
+                },
+              },
+              active: { type: 'boolean' },
+            },
+          },
+          execute: async (_id, input) => toolResult(savePlan(input || {})),
+        },
       ];
     },
   }));
 
+  unregister.push(ctx.events.on((event) => {
+    if (!['turn-settled', 'record-changed', 'chats-changed', 'sources-changed', 'activity-changed'].includes(event.type)) return;
+    syncRoadmapStatuses(true);
+  }));
+
+  syncRoadmapStatuses(false);
   refreshInstructions();
 
   return () => {

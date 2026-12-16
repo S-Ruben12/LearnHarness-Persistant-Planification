@@ -8,17 +8,20 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { activate } = require('../dist/backend.cjs');
 
-test('Persistant Planification saves plans, injects instructions, and reads graph + mastery', async () => {
+test('Persistant Planification links to graph cluster and auto-updates roadmap steps from mastery', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-plan-test-'));
   const dataDirectory = path.join(root, 'plugins', 'learnharness-persistant-planification', 'data');
   const masteryDataDir = path.join(root, 'plugins', 'learnharness-persistant-mastery', 'data');
   fs.mkdirSync(dataDirectory, { recursive: true });
   fs.mkdirSync(masteryDataDir, { recursive: true });
 
+  const snapshotPath = path.join(masteryDataDir, 'mastery-snapshot.json');
   fs.writeFileSync(
-    path.join(masteryDataDir, 'mastery-snapshot.json'),
+    snapshotPath,
     JSON.stringify({
-      nodes: [{ id: 'n_1', level: 4, label: 'Strong', lastStudiedAt: 1700000000000 }],
+      nodes: [
+        { id: 'n_1', level: 2, label: 'Developing', lastStudiedAt: 1700000000000 },
+      ],
       edges: [],
     })
   );
@@ -26,12 +29,19 @@ test('Persistant Planification saves plans, injects instructions, and reads grap
   const handlers = new Map();
   let registeredTools = [];
   let instructionCalls = [];
+  let eventListener = null;
   const ac = new AbortController();
 
   const ctx = {
     dataDirectory,
     signal: ac.signal,
-    events: { emit: () => {}, on: () => () => {} },
+    events: {
+      emit: () => {},
+      on: (fn) => {
+        eventListener = fn;
+        return () => { eventListener = null; };
+      },
+    },
     handle: (name, fn) => {
       handlers.set(name, fn);
       return () => handlers.delete(name);
@@ -61,33 +71,45 @@ test('Persistant Planification saves plans, injects instructions, and reads grap
   const cleanup = activate(ctx);
   assert.equal(instructionCalls.length, 1);
 
+  // Save plan linked to "Mathematics" cluster
+  // Note: n_1 (Derivatives) is at level 2 and n_2 (Integrals) is already in the graph cluster -> both auto-move to in_progress
   const saved = await handlers.get('plan-save')({
-    topic: 'Mathematics',
-    keywords: 'math, calculus',
+    clusterLabel: 'Mathematics',
     objective: 'Teach me everything about mathematics step by step.',
-    steps: [{ title: 'Derivatives', status: 'in_progress' }, { title: 'Integrals', status: 'pending' }],
+    steps: [
+      { title: 'Derivatives', status: 'pending' },
+      { title: 'Integrals', status: 'pending' },
+      { title: 'Topology', status: 'pending' },
+    ],
   });
 
-  assert.equal(saved.topic, 'Mathematics');
-  assert.equal(instructionCalls.length, 2);
-  assert.match(instructionCalls[1].text, /Teach me everything about mathematics step by step/);
+  assert.equal(saved.clusterLabel, 'Mathematics');
+  assert.equal(saved.steps[0].status, 'in_progress');
+  assert.equal(saved.steps[1].status, 'in_progress');
+  assert.equal(saved.steps[2].status, 'pending');
 
-  const getCtxTool = registeredTools.find((t) => t.name === 'planification_get_context');
-  const res = await getCtxTool.execute('call_1', { query: 'continue math' });
-  assert.equal(res.details.matchingPlans.length, 1);
-  assert.equal(res.details.masteryInstalled, true);
-  assert.equal(res.details.graphConcepts.length, 2);
-  assert.equal(res.details.graphConcepts[0].masteryLevel, 4);
-
-  const updateStepTool = registeredTools.find((t) => t.name === 'planification_update_step');
-  await updateStepTool.execute('call_2', {
-    planId: saved.id,
-    stepId: saved.steps[0].id,
-    status: 'done',
-  });
+  // Now simulate n_1 reaching mastery level 4 and firing turn-settled
+  fs.writeFileSync(
+    snapshotPath,
+    JSON.stringify({
+      nodes: [
+        { id: 'n_1', level: 4, label: 'Strong', lastStudiedAt: 1700000001000 },
+        { id: 'n_2', level: 2, label: 'Developing', lastStudiedAt: 1700000001000 },
+      ],
+      edges: [],
+    })
+  );
+  eventListener({ type: 'turn-settled' });
 
   const listed = await handlers.get('plan-list')();
   assert.equal(listed.plans[0].steps[0].status, 'done');
+  assert.equal(listed.plans[0].steps[1].status, 'in_progress');
+  assert.equal(listed.plans[0].steps[2].status, 'pending');
+
+  const getCtxTool = registeredTools.find((t) => t.name === 'planification_get_context');
+  const res = await getCtxTool.execute('call_1', { clusterLabel: 'Mathematics' });
+  assert.equal(res.details.matchingPlans.length, 1);
+  assert.equal(res.details.graphConcepts.length, 2);
 
   cleanup();
   fs.rmSync(root, { recursive: true, force: true });
