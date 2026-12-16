@@ -1,0 +1,11 @@
+{
+  "apiVersion": 1,
+  "id": "learnharness-persistant-planification",
+  "name": "Persistant Planification",
+  "version": "0.1.0",
+  "minAppVersion": "0.7.0",
+  "description": "Persistent learning plans per topic/graph so every teaching session shares the same overarching objective, graph awareness, and mastery-guided next steps.",
+  "main": "main.js",
+  "backend": "backend.cjs",
+  "styles": "styles.css"
+}

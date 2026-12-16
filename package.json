@@ -1,0 +1,9 @@
+{
+  "name": "learnharness-persistant-planification",
+  "version": "0.1.0",
+  "description": "Persistent learning plans per topic/graph for LearnHarness.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/planification.test.mjs"
+  }
+}
