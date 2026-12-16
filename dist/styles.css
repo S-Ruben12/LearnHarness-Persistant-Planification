@@ -112,11 +112,27 @@
   box-sizing: border-box;
   padding: 8px 10px;
   border-radius: 7px;
-  border: 1px solid rgba(128, 128, 128, 0.35);
-  background: rgba(0, 0, 0, 0.15);
-  color: inherit;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+  background-color: var(--card, var(--background, rgba(0, 0, 0, 0.2)));
+  color: var(--foreground, inherit);
   font-family: inherit;
   font-size: 13px;
+}
+
+.pp-input:focus-visible,
+.pp-textarea:focus-visible {
+  outline: 1px solid var(--ring, #8d8d8d);
+  outline-offset: -1px;
+}
+
+select.pp-input {
+  color-scheme: dark light;
+  cursor: pointer;
+}
+
+select.pp-input option {
+  background-color: var(--popover, var(--card, var(--background, #18181b)));
+  color: var(--popover-foreground, var(--foreground, #e6e6e6));
 }
 
 .pp-actions {
